@@ -3,6 +3,7 @@ Shader "Ember Arena/Stone"
     Properties
     {
         _Color ("Color", Color) = (1,1,1,1)
+        _Glow ("Glow", Float) = 0.18
     }
     SubShader
     {
@@ -10,6 +11,7 @@ Shader "Ember Arena/Stone"
         CGPROGRAM
         #pragma surface surf Lambert addshadow
         fixed4 _Color;
+        half _Glow;
         struct Input
         {
             float3 worldPos;
@@ -17,7 +19,7 @@ Shader "Ember Arena/Stone"
         void surf(Input input, inout SurfaceOutput output)
         {
             output.Albedo = _Color.rgb;
-            output.Emission = _Color.rgb * 0.18;
+            output.Emission = _Color.rgb * _Glow;
             output.Alpha = 1;
         }
         ENDCG
