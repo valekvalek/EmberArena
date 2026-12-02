@@ -5,6 +5,8 @@ public sealed partial class EmberArena : MonoBehaviour
 {
     private const float Width = 360f;
     private const float Height = 640f;
+    private const float JoystickDeadZone = 6f;
+    private const float JoystickTravel = 42f;
     private const float PackPause = 0.85f;
     private const float CastWarning = 0.55f;
     private const float BossWarning = 0.75f;
@@ -386,11 +388,10 @@ public sealed partial class EmberArena : MonoBehaviour
         }
 
         player = ClampToField(player + movement * speed * dt, 12);
-        bool moving = movement.sqrMagnitude >= 0.01f;
-        if (moving)
-            heroFacing = movement;
+        bool moving = movement.sqrMagnitude > 0;
         if (moving)
         {
+            heroFacing = movement;
             shieldCharge = 0;
             shieldSpent = false;
         }
@@ -492,7 +493,9 @@ public sealed partial class EmberArena : MonoBehaviour
     private void MovePointer(Vector2 screen)
     {
         Vector2 delta = ToArena(screen) - origin;
-        aim = delta.sqrMagnitude < 36 ? Vector2.zero : Vector2.ClampMagnitude(delta / 42, 1);
+        float distance = delta.magnitude;
+        float strength = Mathf.InverseLerp(JoystickDeadZone, JoystickTravel, distance);
+        aim = strength > 0 ? delta * (strength / distance) : Vector2.zero;
     }
 
     private void ReleasePointer()
@@ -862,8 +865,25 @@ public sealed partial class EmberArena : MonoBehaviour
             Circle(origin + aim * 25, 10, new Color(0.7f, 0.9f, 1f, 0.6f));
         }
 
-        GUI.Label(new Rect(16, 566, 328, 23), "Двигайся пальцем, остановись для выстрела", small);
-        GUI.Label(new Rect(16, 591, 328, 23), "Оранжевый круг — удар, линия — выстрел", small);
+        if (phase == Phase.Fighting)
+            DrawCombatGuide();
+    }
+
+    private void DrawCombatGuide()
+    {
+        const float barWidth = 250f;
+        float charge = 1 - Mathf.Clamp01(attackCooldown / attackInterval);
+        GUI.Label(new Rect(16, 553, 72, 22), "Арбалет", small);
+        Box(new Rect(94, 563, barWidth, 5), Ink);
+        Box(new Rect(94, 563, barWidth * charge, 5), Mint);
+
+        bool touch = Application.isMobilePlatform || Input.touchCount > 0;
+        string movement = touch ? "Потяни палец. Отпусти, чтобы выстрелить." :
+            "WASD или стрелки. Стой, чтобы стрелять.";
+        string danger = wave == 0 ? "Выйди из круга до удара голема." :
+            "Круг отмечает удар, линия — траекторию выстрела.";
+        GUI.Label(new Rect(16, 579, 328, 22), movement, small);
+        GUI.Label(new Rect(16, 601, 328, 22), danger, small);
     }
 
     private void DrawBossHealth(Enemy boss)
