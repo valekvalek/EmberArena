@@ -5,7 +5,8 @@ public sealed class EmberArena : MonoBehaviour
 {
     private const float Width = 360f;
     private const float Height = 640f;
-    private const int FinalWave = 4;
+    private const float PackPause = 0.85f;
+    private const string BestTimeKey = "EmberArena.BestClearMilliseconds.v1";
     private const float CastWarning = 0.55f;
     private const float BossWarning = 0.75f;
     private const float BossSpread = 22f;
@@ -21,6 +22,18 @@ public sealed class EmberArena : MonoBehaviour
     private enum Phase { Ready, Fighting, Upgrade, Defeat, Victory }
     private enum EnemyKind { Stalker, Caster, Runner, Warden }
     private enum Upgrade { Pierce, DoubleShot, Shield, QuickDraw, FleetFoot }
+
+    private static readonly EnemyKind[][][] Waves =
+    {
+        new[] { new[] { EnemyKind.Stalker, EnemyKind.Stalker },
+                new[] { EnemyKind.Stalker, EnemyKind.Stalker } },
+        new[] { new[] { EnemyKind.Stalker, EnemyKind.Caster },
+                new[] { EnemyKind.Stalker, EnemyKind.Caster, EnemyKind.Runner } },
+        new[] { new[] { EnemyKind.Caster, EnemyKind.Runner, EnemyKind.Runner },
+                new[] { EnemyKind.Stalker, EnemyKind.Stalker, EnemyKind.Caster, EnemyKind.Runner } },
+        new[] { new[] { EnemyKind.Stalker, EnemyKind.Runner },
+                new[] { EnemyKind.Warden, EnemyKind.Caster, EnemyKind.Runner } }
+    };
 
     private static readonly Upgrade[] UpgradePool =
     {
@@ -70,6 +83,12 @@ public sealed class EmberArena : MonoBehaviour
     private Vector2 aim;
     private int pointer = -1;
     private int wave;
+    private int nextPack;
+    private float packPause;
+    private int defeatedEnemies;
+    private float fightSeconds;
+    private int bestClearMilliseconds;
+    private bool personalBest;
     private int health;
     private float shieldCharge;
     private bool shieldSpent;
@@ -101,6 +120,7 @@ public sealed class EmberArena : MonoBehaviour
 
     private void Awake()
     {
+        bestClearMilliseconds = PlayerPrefs.GetInt(BestTimeKey, 0);
         disc = MakeDisc(false);
         ring = MakeDisc(true);
         player = Field.center;
@@ -153,6 +173,9 @@ public sealed class EmberArena : MonoBehaviour
             Destroy(enemy.Model.Root.gameObject);
         enemies.Clear();
         wave = 0;
+        defeatedEnemies = 0;
+        fightSeconds = 0;
+        personalBest = false;
         NextWave();
     }
 
@@ -164,23 +187,27 @@ public sealed class EmberArena : MonoBehaviour
         attackCooldown = 0.25f;
         shieldCharge = 0;
         shieldSpent = false;
+        nextPack = 0;
+        packPause = PackPause;
+        ClearShots();
+        impacts.Clear();
+        phase = Phase.Fighting;
+    }
+
+    private void ClearShots()
+    {
         foreach (Shot shot in shots)
             Destroy(shot.Model.gameObject);
         shots.Clear();
-        impacts.Clear();
-        int count = wave == FinalWave ? 3 : 3 + wave;
-        for (int i = 0; i < count; i++)
-        {
-            float angle = (i + 0.5f) * 2 * Mathf.PI / count;
-            Vector2 position = Field.center + new Vector2(145 * Mathf.Cos(angle), 198 * Mathf.Sin(angle));
-            if (Vector2.Distance(position, player) < 70)
-                position = ClampToField(Field.center * 2 - position, 18);
+    }
 
-            EnemyKind kind = EnemyKind.Stalker;
-            if (wave > 1)
-                kind = (EnemyKind)(i % 3);
-            if (wave == FinalWave && i == 0)
-                kind = EnemyKind.Warden;
+    private void SpawnPack(EnemyKind[] pack)
+    {
+        float angle = ChoosePackAngle(pack.Length);
+        for (int i = 0; i < pack.Length; i++)
+        {
+            Vector2 position = SpawnPosition(angle + i * (2 * Mathf.PI / pack.Length));
+            EnemyKind kind = pack[i];
             int hp = kind == EnemyKind.Warden ? 24 : kind == EnemyKind.Stalker ? 3 : 2;
             Color color = kind == EnemyKind.Caster ? new Color32(187, 129, 240, 255) :
                 kind == EnemyKind.Runner ? Ember : new Color32(239, 109, 112, 255);
@@ -192,7 +219,78 @@ public sealed class EmberArena : MonoBehaviour
                 Kind = kind, Position = position, Health = hp, MaxHealth = hp, Cooldown = 1.1f, Model = model
             });
         }
-        phase = Phase.Fighting;
+    }
+
+    private static Vector2 SpawnPosition(float angle) => Field.center +
+        new Vector2(145 * Mathf.Cos(angle), 198 * Mathf.Sin(angle));
+
+    private float ChoosePackAngle(int count)
+    {
+        const int candidates = 12;
+        float start = wave + nextPack * 0.37f;
+        float bestAngle = start;
+        float bestDistance = -1;
+        for (int candidate = 0; candidate < candidates; candidate++)
+        {
+            float angle = start + candidate * (2 * Mathf.PI / (count * candidates));
+            float nearest = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+            {
+                Vector2 spawn = SpawnPosition(angle + i * (2 * Mathf.PI / count));
+                nearest = Mathf.Min(nearest, (spawn - player).sqrMagnitude);
+            }
+            if (nearest > bestDistance)
+            {
+                bestAngle = angle;
+                bestDistance = nearest;
+            }
+        }
+        return bestAngle;
+    }
+
+    private void UpdateEncounter(float dt)
+    {
+        if (enemies.Count > 0)
+            return;
+
+        EnemyKind[][] packs = Waves[wave - 1];
+        if (packPause > 0)
+        {
+            packPause = Mathf.Max(0, packPause - dt);
+            if (packPause == 0)
+            {
+                SpawnPack(packs[nextPack]);
+                nextPack++;
+            }
+            return;
+        }
+
+        ClearShots();
+        if (nextPack < packs.Length)
+            packPause = PackPause;
+        else if (wave == Waves.Length)
+            FinishRun(true);
+        else
+        {
+            phase = Phase.Upgrade;
+            PrepareOffers();
+        }
+    }
+
+    private void FinishRun(bool victory)
+    {
+        heroModel.Root.gameObject.SetActive(true);
+        phase = victory ? Phase.Victory : Phase.Defeat;
+        if (!victory)
+            return;
+
+        int milliseconds = Mathf.Max(1, Mathf.RoundToInt(fightSeconds * 1000));
+        if (bestClearMilliseconds > 0 && milliseconds >= bestClearMilliseconds)
+            return;
+        bestClearMilliseconds = milliseconds;
+        personalBest = true;
+        PlayerPrefs.SetInt(BestTimeKey, milliseconds);
+        PlayerPrefs.Save();
     }
 
     private void Update()
@@ -204,6 +302,7 @@ public sealed class EmberArena : MonoBehaviour
         if (phase != Phase.Fighting || viewport.width <= 0)
             return;
 
+        fightSeconds += Time.deltaTime;
         ReadPointer();
         Vector2 movement = aim;
         if (pointer == -1)
@@ -259,16 +358,9 @@ public sealed class EmberArena : MonoBehaviour
         UpdateShots(dt);
 
         if (health <= 0)
-        {
-            heroModel.Root.gameObject.SetActive(true);
-            phase = Phase.Defeat;
-        }
-        else if (enemies.Count == 0)
-        {
-            phase = wave == FinalWave ? Phase.Victory : Phase.Upgrade;
-            if (phase == Phase.Upgrade)
-                PrepareOffers();
-        }
+            FinishRun(false);
+        else
+            UpdateEncounter(dt);
     }
 
     private void UpdateViewport()
@@ -504,6 +596,7 @@ public sealed class EmberArena : MonoBehaviour
             {
                 Destroy(closest.Model.Root.gameObject);
                 enemies.Remove(closest);
+                defeatedEnemies++;
             }
             shot.FirstTarget = closest;
             shot.HitsRemaining--;
@@ -574,7 +667,14 @@ public sealed class EmberArena : MonoBehaviour
     private void DrawArena()
     {
         GUI.Label(new Rect(16, 15, 320, 38), "EMBER ARENA", title);
-        GUI.Label(new Rect(16, 60, 180, 24), $"Волна {wave} из {FinalWave}", normal);
+        if (wave > 0)
+        {
+            int pack = packPause > 0 ? nextPack + 1 : nextPack;
+            int packCount = Waves[wave - 1].Length;
+            GUI.Label(new Rect(16, 60, 192, 24), $"Волна {wave}/{Waves.Length}  ·  Группа {pack}/{packCount}", normal);
+            if (phase == Phase.Fighting && packPause > 0)
+                GUI.Label(new Rect(16, 83, 320, 20), pack == 1 ? "Волна начинается" : "Приближается новая группа", small);
+        }
         for (int i = 0; i < 6; i++)
             Box(new Rect(218 + 21 * i, 66, 16, 8), i < health ? Mint : new Color32(46, 61, 75, 255));
 
@@ -695,18 +795,36 @@ public sealed class EmberArena : MonoBehaviour
             return;
         }
 
-        Box(new Rect(28, 194, 304, 255), new Color32(32, 47, 64, 255));
-        string heading = phase == Phase.Ready ? "Первая искра" :
-            phase == Phase.Victory ? "Арена пройдена" : "Забег окончен";
-        string description = phase == Phase.Ready
-            ? "Переживи четыре волны и победи Стража. Герой стреляет, когда стоит на месте."
-            : $"Волна {wave} из {FinalWave}. Можно сразу начать новый забег.";
-        GUI.Label(new Rect(47, 222, 266, 42), heading, title);
-        GUI.Label(new Rect(47, 275, 266, 76), description, normal);
-        if (GUI.Button(new Rect(47, 370, 266, 48), phase == Phase.Ready ? "Начать забег" : "Играть снова"))
+        Box(new Rect(28, 184, 304, 279), new Color32(32, 47, 64, 255));
+        if (phase == Phase.Ready)
         {
-            ResetRun();
+            GUI.Label(new Rect(47, 205, 266, 42), "Первая искра", title);
+            GUI.Label(new Rect(47, 261, 266, 83),
+                "Переживи четыре волны и победи Стража. Герой стреляет, когда стоит на месте.", normal);
+            if (GUI.Button(new Rect(47, 396, 266, 48), "Начать забег"))
+                ResetRun();
+            return;
         }
+
+        GUI.Label(new Rect(47, 205, 266, 42), phase == Phase.Victory ? "Арена пройдена" : "Забег окончен", title);
+        int completed = phase == Phase.Victory ? wave : wave - 1;
+        GUI.Label(new Rect(47, 255, 266, 25), $"Пройдено волн   {completed} из {Waves.Length}", normal);
+        GUI.Label(new Rect(47, 285, 266, 25), $"Побеждено врагов   {defeatedEnemies}", normal);
+        GUI.Label(new Rect(47, 315, 266, 25), $"Время в бою   {FormatTime(fightSeconds)}", normal);
+        if (bestClearMilliseconds > 0)
+        {
+            string record = personalBest ? "Новый рекорд" : "Лучшее прохождение";
+            GUI.Label(new Rect(47, 348, 266, 25),
+                $"{record}   {FormatTime(bestClearMilliseconds / 1000f)}", small);
+        }
+        if (GUI.Button(new Rect(47, 396, 266, 48), "Играть снова"))
+            ResetRun();
+    }
+
+    private static string FormatTime(float seconds)
+    {
+        int tenths = Mathf.RoundToInt(seconds * 10);
+        return $"{tenths / 600:00}:{(tenths / 10) % 60:00}.{tenths % 10}";
     }
 
     private void PrepareOffers()
