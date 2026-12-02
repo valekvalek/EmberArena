@@ -6,3 +6,6 @@
 /Builds/
 *.csproj
 *.sln
+/build/
+/playtest-results/
+/node_modules/

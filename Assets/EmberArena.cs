@@ -8,6 +8,7 @@ public sealed partial class EmberArena : MonoBehaviour
     private const float JoystickDeadZone = 6f;
     private const float JoystickTravel = 42f;
     private const float PackPause = 0.85f;
+    private const float ReinforcementPause = 0.55f;
     private const float CastWarning = 0.55f;
     private const float BossWarning = 0.75f;
     private const float BossSpread = 22f;
@@ -93,6 +94,8 @@ public sealed partial class EmberArena : MonoBehaviour
     private float packPause;
     private int defeatedEnemies;
     private float fightSeconds;
+    private float activeFightSeconds;
+    private bool reinforcement;
     private int bestClearMilliseconds;
     private bool personalBest;
     private int health;
@@ -188,6 +191,7 @@ public sealed partial class EmberArena : MonoBehaviour
         nextPack = 0;
         defeatedEnemies = 0;
         fightSeconds = 0;
+        activeFightSeconds = 0;
         personalBest = false;
         StartPack();
     }
@@ -214,6 +218,7 @@ public sealed partial class EmberArena : MonoBehaviour
         shieldCharge = 0;
         shieldSpent = false;
         packPause = PackPause;
+        reinforcement = false;
         phase = Phase.Fighting;
     }
 
@@ -306,7 +311,7 @@ public sealed partial class EmberArena : MonoBehaviour
     private float ChoosePackAngle(int count)
     {
         const int candidates = 12;
-        float start = wave + nextPack * 0.37f;
+        float start = wave + nextPack * 0.37f + (reinforcement ? 0.41f : 0);
         float bestAngle = start;
         float bestDistance = -1;
         for (int candidate = 0; candidate < candidates; candidate++)
@@ -337,13 +342,24 @@ public sealed partial class EmberArena : MonoBehaviour
             packPause = Mathf.Max(0, packPause - dt);
             if (packPause == 0)
             {
-                SpawnPack(packs[nextPack]);
-                nextPack++;
+                if (reinforcement)
+                    SpawnPack(BuildReinforcements());
+                else
+                    SpawnPack(packs[nextPack++]);
             }
             return;
         }
 
         ClearShots();
+        bool bossGroup = nextPack == packs.Length &&
+            wave % ArenaProfile.WavesPerChapter == ArenaProfile.WavesPerChapter - 1;
+        if (!reinforcement && !bossGroup)
+        {
+            reinforcement = true;
+            packPause = ReinforcementPause;
+            return;
+        }
+
         if (nextPack == packs.Length)
             FinishRun(true);
         else
@@ -351,6 +367,20 @@ public sealed partial class EmberArena : MonoBehaviour
             phase = Phase.Upgrade;
             PrepareOffers();
         }
+    }
+
+    private EnemyKind[] BuildReinforcements()
+    {
+        if (wave == 0)
+            return nextPack == 1
+                ? new[] { EnemyKind.Stalker, EnemyKind.Stalker }
+                : new[] { EnemyKind.Stalker, EnemyKind.Stalker, EnemyKind.Stalker };
+
+        EnemyKind ranged = wave % ArenaProfile.WavesPerChapter == 2 ? EnemyKind.Runner : EnemyKind.Caster;
+        EnemyKind flanker = wave == 1 ? EnemyKind.Stalker : EnemyKind.Runner;
+        return nextPack == 1
+            ? new[] { EnemyKind.Stalker, ranged }
+            : new[] { EnemyKind.Stalker, ranged, flanker };
     }
 
     private void FinishRun(bool victory)
@@ -376,6 +406,8 @@ public sealed partial class EmberArena : MonoBehaviour
             return;
 
         fightSeconds += Time.deltaTime;
+        if (enemies.Count > 0)
+            activeFightSeconds += Time.deltaTime;
         ReadPointer();
         Vector2 movement = aim;
         if (pointer == -1)
@@ -824,11 +856,15 @@ public sealed partial class EmberArena : MonoBehaviour
     private void DrawArena()
     {
         GUI.Label(new Rect(16, 15, 320, 38), "EMBER ARENA", title);
-        int pack = packPause > 0 ? nextPack + 1 : nextPack;
+        int pack = packPause > 0 && !reinforcement ? nextPack + 1 : nextPack;
         GUI.Label(new Rect(16, 60, 200, 24),
             $"Волна {ArenaProfile.WaveName(wave)}  ·  Группа {pack}/{packs.Length}", normal);
         if (phase == Phase.Fighting && packPause > 0)
-            GUI.Label(new Rect(16, 83, 320, 20), pack == 1 ? "Волна начинается" : "Приближается новая группа", small);
+        {
+            string announcement = reinforcement ? "Подходит подкрепление" :
+                pack == 1 ? "Волна начинается" : "Приближается новая группа";
+            GUI.Label(new Rect(16, 83, 320, 20), announcement, small);
+        }
 
         const float spacing = 3;
         float segment = 112f / maximumHealth;
@@ -1004,11 +1040,11 @@ public sealed partial class EmberArena : MonoBehaviour
         GUI.Label(new Rect(43, 182, 274, 42), victory ? "Волна пройдена" : "Забег окончен", title);
         GUI.Label(new Rect(43, 231, 274, 25), $"Волна {ArenaProfile.WaveName(wave)}  ·  Группа {nextPack}/{packs.Length}", normal);
         GUI.Label(new Rect(43, 261, 274, 25), $"Побеждено врагов   {defeatedEnemies}", normal);
-        GUI.Label(new Rect(43, 291, 274, 25), $"Время в бою   {FormatTime(fightSeconds)}", normal);
+        GUI.Label(new Rect(43, 291, 274, 25), $"Активный бой   {FormatTime(activeFightSeconds)}", normal);
         if (bestClearMilliseconds > 0)
         {
             string record = personalBest ? "Новый рекорд" : "Лучшее прохождение";
-            GUI.Label(new Rect(43, 322, 274, 25), $"{record}   {FormatTime(bestClearMilliseconds / 1000f)}", small);
+            GUI.Label(new Rect(43, 322, 274, 25), $"{record} с паузами   {FormatTime(bestClearMilliseconds / 1000f)}", small);
         }
 
         bool hasNext = victory && wave + 1 < ArenaProfile.WaveCount;
