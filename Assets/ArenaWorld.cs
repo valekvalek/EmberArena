@@ -203,10 +203,10 @@ internal sealed class ArenaWorld
         model.localScale = Vector3.one * scale;
         if (kind < 0 || kind == 0)
         {
-            Fighter fighter = CreateSculptedFighter(model, kind < 0);
+            Fighter sculptedFighter = CreateSculptedFighter(model, kind < 0);
             if (kind < 0)
                 TintHero(model, color);
-            return fighter;
+            return sculptedFighter;
         }
 
         Color armor = dark;
