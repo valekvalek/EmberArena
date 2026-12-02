@@ -202,7 +202,12 @@ internal sealed class ArenaWorld
         Transform model = Group(kind < 0 ? "Ranger" : "Sentinel", root, Vector3.zero);
         model.localScale = Vector3.one * scale;
         if (kind < 0 || kind == 0)
-            return CreateSculptedFighter(model, kind < 0);
+        {
+            Fighter fighter = CreateSculptedFighter(model, kind < 0);
+            if (kind < 0)
+                TintHero(model, color);
+            return fighter;
+        }
 
         Color armor = dark;
         Part(model, PrimitiveType.Cylinder, new Vector3(0, 0.016f, 0),
@@ -248,6 +253,19 @@ internal sealed class ArenaWorld
                 new Vector3(0.068f, 0.16f, 0.1f), bronze);
         }
         return fighter;
+    }
+
+    private void TintHero(Transform model, Color color)
+    {
+        Color32 original = new Color32(49, 162, 153, 255);
+        foreach (MeshRenderer renderer in model.GetComponentsInChildren<MeshRenderer>())
+        {
+            Material[] palette = renderer.sharedMaterials;
+            for (int i = 0; i < palette.Length; i++)
+                if (((Color32)palette[i].color).Equals(original))
+                    palette[i] = GetMaterial(color);
+            renderer.sharedMaterials = palette;
+        }
     }
 
     private Fighter CreateSculptedFighter(Transform model, bool hero)
