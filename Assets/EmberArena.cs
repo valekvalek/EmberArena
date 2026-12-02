@@ -9,6 +9,9 @@ public sealed class EmberArena : MonoBehaviour
     private const float CastWarning = 0.55f;
     private const float BossWarning = 0.75f;
     private const float BossSpread = 22f;
+    private const float GolemWindup = 0.62f;
+    private const float RunnerWindup = 0.34f;
+    private const float ShieldChargeTime = 0.9f;
     private const float ImpactDuration = 0.32f;
     private static readonly Rect Field = new Rect(16, 104, 328, 446);
     private static readonly Color Ink = new Color32(14, 21, 32, 255);
@@ -17,6 +20,12 @@ public sealed class EmberArena : MonoBehaviour
 
     private enum Phase { Ready, Fighting, Upgrade, Defeat, Victory }
     private enum EnemyKind { Stalker, Caster, Runner, Warden }
+    private enum Upgrade { Pierce, DoubleShot, Shield, QuickDraw, FleetFoot }
+
+    private static readonly Upgrade[] UpgradePool =
+    {
+        Upgrade.Pierce, Upgrade.DoubleShot, Upgrade.Shield, Upgrade.QuickDraw, Upgrade.FleetFoot
+    };
 
     private sealed class Enemy
     {
@@ -28,6 +37,8 @@ public sealed class EmberArena : MonoBehaviour
         public float Recoil;
         public float Windup;
         public Vector2 CastDirection;
+        public float Flinch;
+        public Vector2 HitDirection;
         public ArenaWorld.Fighter Model;
     }
 
@@ -36,6 +47,8 @@ public sealed class EmberArena : MonoBehaviour
         public Vector2 Position;
         public Vector2 Velocity;
         public bool Hostile;
+        public int HitsRemaining;
+        public Enemy FirstTarget;
         public Transform Model;
     }
 
@@ -46,6 +59,8 @@ public sealed class EmberArena : MonoBehaviour
         public Color Color;
     }
 
+    private readonly HashSet<Upgrade> upgrades = new HashSet<Upgrade>();
+    private readonly List<Upgrade> offers = new List<Upgrade>();
     private readonly List<Impact> impacts = new List<Impact>();
     private readonly List<Enemy> enemies = new List<Enemy>();
     private readonly List<Shot> shots = new List<Shot>();
@@ -56,7 +71,8 @@ public sealed class EmberArena : MonoBehaviour
     private int pointer = -1;
     private int wave;
     private int health;
-    private int damage;
+    private float shieldCharge;
+    private bool shieldSpent;
     private float attackInterval;
     private float attackCooldown;
     private float protection;
@@ -65,10 +81,13 @@ public sealed class EmberArena : MonoBehaviour
     private ArenaWorld.Fighter heroModel;
     private Vector2 heroFacing = Vector2.up;
     private float recoil;
+    private float doubleShotAngle;
     private Texture2D disc;
+    private Texture2D ring;
     private GUIStyle title;
     private GUIStyle normal;
     private GUIStyle small;
+    private GUIStyle cardDetail;
     private Rect viewport;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -82,27 +101,36 @@ public sealed class EmberArena : MonoBehaviour
 
     private void Awake()
     {
-        disc = new Texture2D(64, 64, TextureFormat.RGBA32, false);
-        var pixels = new Color32[64 * 64];
-        for (int y = 0; y < 64; y++)
-        for (int x = 0; x < 64; x++)
-        {
-            float radius = new Vector2(x - 31.5f, y - 31.5f).magnitude;
-            pixels[y * 64 + x] = new Color32(255, 255, 255,
-                (byte)(255 * Mathf.Clamp01(31.5f - radius)));
-        }
-        disc.SetPixels32(pixels);
-        disc.Apply();
+        disc = MakeDisc(false);
+        ring = MakeDisc(true);
         player = Field.center;
         world = new ArenaWorld(transform);
         heroModel = world.CreateFighter(-1, Mint, 1.15f);
         heroModel.Place(WorldPosition(player), Direction(heroFacing), false, 0, 1);
     }
 
+    private static Texture2D MakeDisc(bool outline)
+    {
+        var texture = new Texture2D(64, 64, TextureFormat.RGBA32, false);
+        var pixels = new Color32[64 * 64];
+        for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++)
+        {
+            float radius = new Vector2(x - 31.5f, y - 31.5f).magnitude;
+            float outer = Mathf.Clamp01(31.5f - radius);
+            float inner = outline ? Mathf.Clamp01(radius - 28.5f) : 1;
+            pixels[y * 64 + x] = new Color32(255, 255, 255, (byte)(255 * outer * inner));
+        }
+        texture.SetPixels32(pixels);
+        texture.Apply();
+        return texture;
+    }
+
     private void OnDestroy()
     {
         world?.Dispose();
         Destroy(disc);
+        Destroy(ring);
     }
 
     private static Vector3 Direction(Vector2 planar) => new Vector3(planar.x, 0, -planar.y);
@@ -113,11 +141,13 @@ public sealed class EmberArena : MonoBehaviour
     {
         player = Field.center;
         health = 6;
-        damage = 1;
+        upgrades.Clear();
+        offers.Clear();
         speed = 155;
         attackInterval = 0.48f;
         protection = 0;
         recoil = 0;
+        doubleShotAngle = 11;
         heroFacing = Vector2.up;
         foreach (Enemy enemy in enemies)
             Destroy(enemy.Model.Root.gameObject);
@@ -132,6 +162,8 @@ public sealed class EmberArena : MonoBehaviour
         pointer = -1;
         aim = Vector2.zero;
         attackCooldown = 0.25f;
+        shieldCharge = 0;
+        shieldSpent = false;
         foreach (Shot shot in shots)
             Destroy(shot.Model.gameObject);
         shots.Clear();
@@ -187,10 +219,19 @@ public sealed class EmberArena : MonoBehaviour
         bool moving = movement.sqrMagnitude >= 0.01f;
         if (moving)
             heroFacing = movement;
+        if (moving)
+        {
+            shieldCharge = 0;
+            shieldSpent = false;
+        }
+        else if (upgrades.Contains(Upgrade.Shield) && !shieldSpent)
+        {
+            shieldCharge = Mathf.Min(ShieldChargeTime, shieldCharge + dt);
+        }
         recoil = Mathf.Max(0, recoil - dt * 7);
         attackCooldown -= dt;
         protection -= dt;
-        if (movement.sqrMagnitude < 0.01f && attackCooldown <= 0 && enemies.Count > 0)
+        if (!moving && attackCooldown <= 0 && enemies.Count > 0)
         {
             Enemy nearest = enemies[0];
             foreach (Enemy enemy in enemies)
@@ -202,6 +243,11 @@ public sealed class EmberArena : MonoBehaviour
                 heroFacing = target;
             recoil = 1;
             Fire(player, heroFacing, 385, false);
+            if (upgrades.Contains(Upgrade.DoubleShot))
+            {
+                Fire(player, RotateAim(heroFacing, doubleShotAngle), 385, false);
+                doubleShotAngle = -doubleShotAngle;
+            }
             attackCooldown = attackInterval;
         }
 
@@ -218,7 +264,11 @@ public sealed class EmberArena : MonoBehaviour
             phase = Phase.Defeat;
         }
         else if (enemies.Count == 0)
+        {
             phase = wave == FinalWave ? Phase.Victory : Phase.Upgrade;
+            if (phase == Phase.Upgrade)
+                PrepareOffers();
+        }
     }
 
     private void UpdateViewport()
@@ -294,42 +344,65 @@ public sealed class EmberArena : MonoBehaviour
         bool windingUp = enemy.Windup > 0;
         float pace = enemy.Kind == EnemyKind.Runner ? 118 : 58;
         float radius = Radius(enemy);
-        bool moving = !windingUp && (!ranged || distance > 132);
+        float attackRange = ranged ? 225 : MeleeRadius(enemy);
+        float stopDistance = ranged ? 132 : attackRange - 8;
+        bool moving = !windingUp && distance > stopDistance;
         if (moving)
             enemy.Position = ClampToField(enemy.Position + offset.normalized * pace * dt, radius);
 
-        if (distance < radius + 10)
-            HurtPlayer();
         enemy.Recoil = Mathf.Max(0, enemy.Recoil - dt * 6);
+        enemy.Flinch = Mathf.Max(0, enemy.Flinch - dt * 8);
         if (windingUp)
         {
             enemy.Windup = Mathf.Max(0, enemy.Windup - dt);
             if (enemy.Windup == 0)
             {
-                Fire(enemy.Position, enemy.CastDirection, 151, true);
-                if (boss)
+                if (ranged)
                 {
-                    Fire(enemy.Position, RotateAim(enemy.CastDirection, BossSpread), 151, true);
-                    Fire(enemy.Position, RotateAim(enemy.CastDirection, -BossSpread), 151, true);
+                    Fire(enemy.Position, enemy.CastDirection, 151, true);
+                    if (boss)
+                    {
+                        Fire(enemy.Position, RotateAim(enemy.CastDirection, BossSpread), 151, true);
+                        Fire(enemy.Position, RotateAim(enemy.CastDirection, -BossSpread), 151, true);
+                    }
+                }
+                else
+                {
+                    if (InsideMelee(enemy))
+                        HurtPlayer();
+                    AddImpact(enemy.Position, Ember);
                 }
                 enemy.Recoil = 1;
                 enemy.Cooldown = boss ? 0.7f : 1.1f;
             }
         }
-        else if (ranged)
+        else
         {
             enemy.Cooldown = Mathf.Max(0, enemy.Cooldown - dt);
-            if (enemy.Cooldown == 0 && distance > 0.01f && distance <= 225)
+            Vector2 target = player - enemy.Position;
+            if (enemy.Cooldown == 0 && target.sqrMagnitude <= attackRange * attackRange &&
+                (!ranged || target.sqrMagnitude > 0.0001f))
             {
-                Vector2 target = player - enemy.Position;
-                enemy.CastDirection = target.sqrMagnitude > 0.0001f ? target.normalized : offset.normalized;
-                enemy.Windup = boss ? BossWarning : CastWarning;
+                enemy.CastDirection = target.normalized;
+                enemy.Windup = ranged ? (boss ? BossWarning : CastWarning) : MeleeWindup(enemy);
                 moving = false;
             }
         }
 
         Vector2 facing = windingUp || enemy.Windup > 0 ? enemy.CastDirection : offset;
-        enemy.Model.Place(WorldPosition(enemy.Position), Direction(facing), moving, enemy.Recoil, dt);
+        Vector3 visualOffset = Direction(enemy.HitDirection) * (0.13f * enemy.Flinch);
+        if (!ranged)
+            visualOffset.y -= 0.13f * (enemy.Windup / MeleeWindup(enemy));
+        enemy.Model.Place(WorldPosition(enemy.Position) + visualOffset, Direction(facing), moving, enemy.Recoil, dt);
+    }
+
+    private static float MeleeRadius(Enemy enemy) => enemy.Kind == EnemyKind.Runner ? 33 : 44;
+    private static float MeleeWindup(Enemy enemy) => enemy.Kind == EnemyKind.Runner ? RunnerWindup : GolemWindup;
+
+    private bool InsideMelee(Enemy enemy)
+    {
+        float radius = MeleeRadius(enemy);
+        return (player - enemy.Position).sqrMagnitude <= radius * radius;
     }
 
     private static Vector2 RotateAim(Vector2 direction, float degrees) =>
@@ -347,7 +420,11 @@ public sealed class EmberArena : MonoBehaviour
         model.position = ShotPosition(position, hostile);
         if (direction.sqrMagnitude > 0.001f)
             model.rotation = Quaternion.LookRotation(Direction(direction));
-        shots.Add(new Shot { Position = position, Velocity = direction.normalized * speed, Hostile = hostile, Model = model });
+        shots.Add(new Shot
+        {
+            Position = position, Velocity = direction.normalized * speed, Hostile = hostile, Model = model,
+            HitsRemaining = !hostile && upgrades.Contains(Upgrade.Pierce) ? 2 : 1
+        });
     }
 
     private static Vector3 ShotPosition(Vector2 position, bool hostile) =>
@@ -357,6 +434,14 @@ public sealed class EmberArena : MonoBehaviour
     {
         if (protection > 0 || health <= 0)
             return;
+        if (shieldCharge >= ShieldChargeTime && !shieldSpent)
+        {
+            shieldSpent = true;
+            shieldCharge = 0;
+            protection = 0.18f;
+            AddImpact(player, Mint);
+            return;
+        }
         health--;
         protection = 0.8f;
         AddImpact(player, new Color32(255, 104, 104, 255));
@@ -373,27 +458,13 @@ public sealed class EmberArena : MonoBehaviour
             bool hit = false;
             if (shot.Hostile)
             {
-                hit = Intersects(previous, shot.Position, player, 12);
+                hit = HitEntry(previous, shot.Position, player, 12) <= 1;
                 if (hit)
                     HurtPlayer();
             }
             else
             {
-                for (int j = enemies.Count - 1; j >= 0; j--)
-                {
-                    Enemy enemy = enemies[j];
-                    if (!Intersects(previous, shot.Position, enemy.Position, Radius(enemy) + 3))
-                        continue;
-                    enemy.Health -= damage;
-                    AddImpact(enemy.Position, Mint);
-                    if (enemy.Health <= 0)
-                    {
-                        Destroy(enemy.Model.Root.gameObject);
-                        enemies.RemoveAt(j);
-                    }
-                    hit = true;
-                    break;
-                }
+                hit = HitEnemies(shot, previous);
             }
 
             if (hit || !Field.Contains(shot.Position))
@@ -402,6 +473,58 @@ public sealed class EmberArena : MonoBehaviour
                 shots.RemoveAt(i);
             }
         }
+    }
+
+    private bool HitEnemies(Shot shot, Vector2 start)
+    {
+        while (shot.HitsRemaining > 0)
+        {
+            Enemy closest = null;
+            float earliest = float.PositiveInfinity;
+            foreach (Enemy enemy in enemies)
+            {
+                if (enemy == shot.FirstTarget)
+                    continue;
+                float entry = HitEntry(start, shot.Position, enemy.Position, Radius(enemy) + 3);
+                if (entry < earliest)
+                {
+                    earliest = entry;
+                    closest = enemy;
+                }
+            }
+
+            if (closest == null)
+                return false;
+
+            closest.Health--;
+            closest.Flinch = 1;
+            closest.HitDirection = shot.Velocity.normalized;
+            AddImpact(closest.Position, Mint);
+            if (closest.Health <= 0)
+            {
+                Destroy(closest.Model.Root.gameObject);
+                enemies.Remove(closest);
+            }
+            shot.FirstTarget = closest;
+            shot.HitsRemaining--;
+        }
+        return true;
+    }
+
+    private static float HitEntry(Vector2 start, Vector2 end, Vector2 center, float radius)
+    {
+        Vector2 offset = start - center;
+        float outside = offset.sqrMagnitude - radius * radius;
+        if (outside <= 0)
+            return 0;
+        Vector2 step = end - start;
+        float length = step.sqrMagnitude;
+        float projected = Vector2.Dot(step, offset);
+        float discriminant = projected * projected - length * outside;
+        if (length <= 0 || projected >= 0 || discriminant < 0)
+            return float.PositiveInfinity;
+        float entry = (-projected - Mathf.Sqrt(discriminant)) / length;
+        return entry <= 1 ? entry : float.PositiveInfinity;
     }
 
     private void AddImpact(Vector2 position, Color color)
@@ -422,15 +545,6 @@ public sealed class EmberArena : MonoBehaviour
         }
     }
 
-    private static bool Intersects(Vector2 start, Vector2 end, Vector2 center, float radius)
-    {
-        Vector2 line = end - start;
-        float along = line.sqrMagnitude > 0
-            ? Mathf.Clamp01(Vector2.Dot(center - start, line) / line.sqrMagnitude)
-            : 0;
-        return (start + line * along - center).sqrMagnitude <= radius * radius;
-    }
-
     private void OnGUI()
     {
         UpdateViewport();
@@ -441,6 +555,7 @@ public sealed class EmberArena : MonoBehaviour
             title = new GUIStyle(GUI.skin.label) { fontSize = 26, fontStyle = FontStyle.Bold };
             normal = new GUIStyle(GUI.skin.label) { fontSize = 15, wordWrap = true };
             small = new GUIStyle(GUI.skin.label) { fontSize = 12 };
+            cardDetail = new GUIStyle(small) { wordWrap = true };
         }
 
         Box(new Rect(0, 0, viewport.xMin, Screen.height), Ink);
@@ -464,7 +579,10 @@ public sealed class EmberArena : MonoBehaviour
             Box(new Rect(218 + 21 * i, 66, 16, 8), i < health ? Mint : new Color32(46, 61, 75, 255));
 
         if (phase == Phase.Fighting)
+        {
             DrawWarnings();
+            DrawShield();
+        }
         DrawImpacts();
 
         foreach (Enemy enemy in enemies)
@@ -484,7 +602,7 @@ public sealed class EmberArena : MonoBehaviour
         }
 
         GUI.Label(new Rect(16, 566, 328, 23), "Двигайся пальцем, остановись для выстрела", small);
-        GUI.Label(new Rect(16, 591, 328, 23), "Оранжевые линии показывают, куда полетит выстрел", small);
+        GUI.Label(new Rect(16, 591, 328, 23), "Оранжевый круг — удар, линия — выстрел", small);
     }
 
     private void DrawWarnings()
@@ -493,6 +611,15 @@ public sealed class EmberArena : MonoBehaviour
         {
             if (enemy.Windup <= 0)
                 continue;
+
+            if (enemy.Kind == EnemyKind.Stalker || enemy.Kind == EnemyKind.Runner)
+            {
+                float progressMelee = 1 - enemy.Windup / MeleeWindup(enemy);
+                Color fill = new Color(1f, 0.45f, 0.19f, Mathf.Lerp(0.13f, 0.44f, progressMelee));
+                DrawGroundDisc(enemy.Position, MeleeRadius(enemy), fill,
+                    new Color(1f, 0.66f, 0.34f, 0.9f));
+                continue;
+            }
 
             bool boss = enemy.Kind == EnemyKind.Warden;
             float progress = 1 - enemy.Windup / (boss ? BossWarning : CastWarning);
@@ -504,6 +631,25 @@ public sealed class EmberArena : MonoBehaviour
                 DrawWarningRay(enemy.Position, RotateAim(enemy.CastDirection, -BossSpread), color, progress);
             }
         }
+    }
+
+    private void DrawShield()
+    {
+        if (shieldCharge <= 0)
+            return;
+        float charge = shieldCharge / ShieldChargeTime;
+        DrawGroundDisc(player, 19, new Color(0.41f, 0.9f, 0.78f, 0.12f * charge),
+            new Color(0.41f, 0.9f, 0.78f, charge));
+    }
+
+    private void DrawGroundDisc(Vector2 position, float radius, Color fill, Color outline)
+    {
+        Vector2 center = ToArena(world.Project(WorldPosition(position) + Vector3.up * 0.04f));
+        Vector2 edge = ToArena(world.Project(WorldPosition(position + Vector2.one * radius) + Vector3.up * 0.04f));
+        Vector2 size = new Vector2(Mathf.Abs(edge.x - center.x), Mathf.Abs(edge.y - center.y));
+        var rect = new Rect(center - size, size * 2);
+        DrawTexture(rect, disc, fill);
+        DrawTexture(rect, ring, outline);
     }
 
     private void DrawWarningRay(Vector2 start, Vector2 direction, Color color, float progress)
@@ -543,31 +689,13 @@ public sealed class EmberArena : MonoBehaviour
 
     private void DrawOverlay()
     {
-        Box(new Rect(28, 194, 304, 255), new Color32(32, 47, 64, 255));
         if (phase == Phase.Upgrade)
         {
-            GUI.Label(new Rect(47, 211, 266, 42), "Улучшение", title);
-            if (GUI.Button(new Rect(47, 264, 266, 43), "+1 к урону"))
-            {
-                damage++;
-                NextWave();
-            }
-            else if (GUI.Button(new Rect(47, 320, 266, 43), "Атака на 25% чаще"))
-            {
-                attackInterval /= 1.25f;
-                NextWave();
-            }
-            else if (GUI.Button(new Rect(47, 376, 266, 43), health < 6 ? "+2 здоровья" : "+20% к движению"))
-            {
-                if (health < 6)
-                    health = Mathf.Min(6, health + 2);
-                else
-                    speed *= 1.2f;
-                NextWave();
-            }
+            DrawUpgradeCards();
             return;
         }
 
+        Box(new Rect(28, 194, 304, 255), new Color32(32, 47, 64, 255));
         string heading = phase == Phase.Ready ? "Первая искра" :
             phase == Phase.Victory ? "Арена пройдена" : "Забег окончен";
         string description = phase == Phase.Ready
@@ -581,19 +709,79 @@ public sealed class EmberArena : MonoBehaviour
         }
     }
 
-    private void Circle(Vector2 center, float radius, Color color)
+    private void PrepareOffers()
     {
-        Color previous = GUI.color;
-        GUI.color = color;
-        GUI.DrawTexture(new Rect(center.x - radius, center.y - radius, 2 * radius, 2 * radius), disc);
-        GUI.color = previous;
+        offers.Clear();
+        if (wave == 1)
+        {
+            offers.Add(Upgrade.Pierce);
+            offers.Add(Upgrade.DoubleShot);
+            offers.Add(Upgrade.Shield);
+            return;
+        }
+
+        var available = new List<Upgrade>();
+        foreach (Upgrade upgrade in UpgradePool)
+            if (!upgrades.Contains(upgrade))
+                available.Add(upgrade);
+
+        while (offers.Count < 3 && available.Count > 0)
+        {
+            int index = Random.Range(0, available.Count);
+            offers.Add(available[index]);
+            available.RemoveAt(index);
+        }
     }
 
-    private static void Box(Rect rect, Color color)
+    private static (string Name, string Detail) UpgradeText(Upgrade upgrade)
+    {
+        switch (upgrade)
+        {
+            case Upgrade.Pierce: return ("Пробитие", "Болт поражает до двух врагов.");
+            case Upgrade.DoubleShot: return ("Двойной выстрел", "Два болта расходятся под небольшим углом.");
+            case Upgrade.Shield: return ("Щит", "Через 0,9 с на месте блокирует один удар. Движение сбрасывает заряд.");
+            case Upgrade.QuickDraw: return ("Быстрая перезарядка", "Арбалет стреляет на 25% чаще.");
+            default: return ("Лёгкий шаг", "Герой движется на 20% быстрее.");
+        }
+    }
+
+    private void DrawUpgradeCards()
+    {
+        Box(new Rect(24, 155, 312, 330), new Color32(32, 47, 64, 255));
+        GUI.Label(new Rect(39, 170, 284, 39), "Выбери улучшение", title);
+        for (int index = 0; index < offers.Count; index++)
+        {
+            Upgrade upgrade = offers[index];
+            var (name, detail) = UpgradeText(upgrade);
+            float top = 220 + index * 83;
+            if (GUI.Button(new Rect(39, top, 282, 72), GUIContent.none))
+            {
+                upgrades.Add(upgrade);
+                if (upgrade == Upgrade.QuickDraw)
+                    attackInterval /= 1.25f;
+                else if (upgrade == Upgrade.FleetFoot)
+                    speed *= 1.2f;
+                NextWave();
+                return;
+            }
+
+            GUI.Label(new Rect(50, top + 6, 259, 23), name, normal);
+            GUI.Label(new Rect(50, top + 29, 259, 41), detail, cardDetail);
+        }
+    }
+
+    private void Circle(Vector2 center, float radius, Color color)
+    {
+        DrawTexture(new Rect(center.x - radius, center.y - radius, 2 * radius, 2 * radius), disc, color);
+    }
+
+    private static void Box(Rect rect, Color color) => DrawTexture(rect, Texture2D.whiteTexture, color);
+
+    private static void DrawTexture(Rect rect, Texture2D texture, Color color)
     {
         Color previous = GUI.color;
         GUI.color = color;
-        GUI.DrawTexture(rect, Texture2D.whiteTexture);
+        GUI.DrawTexture(rect, texture);
         GUI.color = previous;
     }
 }
