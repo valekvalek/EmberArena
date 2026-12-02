@@ -1,0 +1,485 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+public sealed class EmberArena : MonoBehaviour
+{
+    private const float Width = 360f;
+    private const float Height = 640f;
+    private const int FinalWave = 4;
+    private static readonly Rect Field = new Rect(16, 104, 328, 446);
+    private static readonly Color Ink = new Color32(14, 21, 32, 255);
+    private static readonly Color Ember = new Color32(255, 190, 103, 255);
+    private static readonly Color Mint = new Color32(110, 229, 200, 255);
+
+    private enum Phase { Ready, Fighting, Upgrade, Defeat, Victory }
+    private enum EnemyKind { Stalker, Caster, Runner, Warden }
+
+    private sealed class Enemy
+    {
+        public EnemyKind Kind;
+        public Vector2 Position;
+        public int Health;
+        public int MaxHealth;
+        public float Cooldown;
+        public float Recoil;
+        public ArenaWorld.Fighter Model;
+    }
+
+    private sealed class Shot
+    {
+        public Vector2 Position;
+        public Vector2 Velocity;
+        public bool Hostile;
+        public Transform Model;
+    }
+
+    private readonly List<Enemy> enemies = new List<Enemy>();
+    private readonly List<Shot> shots = new List<Shot>();
+    private Phase phase;
+    private Vector2 player;
+    private Vector2 origin;
+    private Vector2 aim;
+    private int pointer = -1;
+    private int wave;
+    private int health;
+    private int damage;
+    private float attackInterval;
+    private float attackCooldown;
+    private float protection;
+    private float speed;
+    private ArenaWorld world;
+    private ArenaWorld.Fighter heroModel;
+    private Vector2 heroFacing = Vector2.up;
+    private float recoil;
+    private Texture2D disc;
+    private GUIStyle title;
+    private GUIStyle normal;
+    private GUIStyle small;
+    private Rect viewport;
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    private static void StartGame()
+    {
+        Application.targetFrameRate = 60;
+        Screen.orientation = ScreenOrientation.Portrait;
+        Input.simulateMouseWithTouches = true;
+        new GameObject("Ember Arena").AddComponent<EmberArena>();
+    }
+
+    private void Awake()
+    {
+        disc = new Texture2D(64, 64, TextureFormat.RGBA32, false);
+        var pixels = new Color32[64 * 64];
+        for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++)
+        {
+            float radius = new Vector2(x - 31.5f, y - 31.5f).magnitude;
+            pixels[y * 64 + x] = new Color32(255, 255, 255,
+                (byte)(255 * Mathf.Clamp01(31.5f - radius)));
+        }
+        disc.SetPixels32(pixels);
+        disc.Apply();
+        player = Field.center;
+        world = new ArenaWorld(transform);
+        heroModel = world.CreateFighter(-1, Mint, 1.15f);
+        heroModel.Place(WorldPosition(player), Direction(heroFacing), false, 0, 1);
+    }
+
+    private void OnDestroy()
+    {
+        world?.Dispose();
+        Destroy(disc);
+    }
+
+    private static Vector3 Direction(Vector2 planar) => new Vector3(planar.x, 0, -planar.y);
+    private static Vector3 WorldPosition(Vector2 position) => Direction(position - Field.center) / 40;
+
+
+    private void ResetRun()
+    {
+        player = Field.center;
+        health = 6;
+        damage = 1;
+        speed = 155;
+        attackInterval = 0.48f;
+        protection = 0;
+        recoil = 0;
+        heroFacing = Vector2.up;
+        foreach (Enemy enemy in enemies)
+            Destroy(enemy.Model.Root.gameObject);
+        enemies.Clear();
+        wave = 0;
+        NextWave();
+    }
+
+    private void NextWave()
+    {
+        wave++;
+        pointer = -1;
+        aim = Vector2.zero;
+        attackCooldown = 0.25f;
+        foreach (Shot shot in shots)
+            Destroy(shot.Model.gameObject);
+        shots.Clear();
+        int count = wave == FinalWave ? 3 : 3 + wave;
+        for (int i = 0; i < count; i++)
+        {
+            float angle = (i + 0.5f) * 2 * Mathf.PI / count;
+            Vector2 position = Field.center + new Vector2(145 * Mathf.Cos(angle), 198 * Mathf.Sin(angle));
+            if (Vector2.Distance(position, player) < 70)
+                position = ClampToField(Field.center * 2 - position, 18);
+
+            EnemyKind kind = EnemyKind.Stalker;
+            if (wave > 1)
+                kind = (EnemyKind)(i % 3);
+            if (wave == FinalWave && i == 0)
+                kind = EnemyKind.Warden;
+            int hp = kind == EnemyKind.Warden ? 24 : kind == EnemyKind.Stalker ? 3 : 2;
+            Color color = kind == EnemyKind.Caster ? new Color32(187, 129, 240, 255) :
+                kind == EnemyKind.Runner ? Ember : new Color32(239, 109, 112, 255);
+            float scale = kind == EnemyKind.Warden ? 1.95f : kind == EnemyKind.Runner ? 0.86f : 1;
+            ArenaWorld.Fighter model = world.CreateFighter((int)kind, color, scale);
+            model.Place(WorldPosition(position), Direction(player - position), false, 0, 1);
+            enemies.Add(new Enemy
+            {
+                Kind = kind, Position = position, Health = hp, MaxHealth = hp, Cooldown = 1.1f, Model = model
+            });
+        }
+        phase = Phase.Fighting;
+    }
+
+    private void Update()
+    {
+        UpdateViewport();
+        world.SetViewport(viewport);
+        if (phase != Phase.Fighting)
+            return;
+
+        float dt = Mathf.Min(Time.deltaTime, 0.05f);
+        ReadPointer();
+        Vector2 movement = aim;
+        if (pointer == -1)
+        {
+            movement = new Vector2(
+                (Input.GetKey(KeyCode.D) || Input.GetKey(KeyCode.RightArrow) ? 1 : 0) -
+                (Input.GetKey(KeyCode.A) || Input.GetKey(KeyCode.LeftArrow) ? 1 : 0),
+                (Input.GetKey(KeyCode.S) || Input.GetKey(KeyCode.DownArrow) ? 1 : 0) -
+                (Input.GetKey(KeyCode.W) || Input.GetKey(KeyCode.UpArrow) ? 1 : 0)).normalized;
+        }
+
+        player = ClampToField(player + movement * speed * dt, 12);
+        bool moving = movement.sqrMagnitude >= 0.01f;
+        if (moving)
+            heroFacing = movement;
+        recoil = Mathf.Max(0, recoil - dt * 7);
+        attackCooldown -= dt;
+        protection -= dt;
+        if (movement.sqrMagnitude < 0.01f && attackCooldown <= 0 && enemies.Count > 0)
+        {
+            Enemy nearest = enemies[0];
+            foreach (Enemy enemy in enemies)
+                if ((enemy.Position - player).sqrMagnitude < (nearest.Position - player).sqrMagnitude)
+                    nearest = enemy;
+
+            Vector2 target = nearest.Position - player;
+            if (target.sqrMagnitude > 0.01f)
+                heroFacing = target;
+            recoil = 1;
+            Fire(player, heroFacing, 385, false);
+            attackCooldown = attackInterval;
+        }
+
+        heroModel.Place(WorldPosition(player), Direction(heroFacing), moving, recoil, dt);
+        heroModel.Root.gameObject.SetActive(protection <= 0 || Mathf.Repeat(protection, 0.18f) < 0.11f);
+
+        foreach (Enemy enemy in enemies)
+            UpdateEnemy(enemy, dt);
+        UpdateShots(dt);
+
+        if (health <= 0)
+        {
+            heroModel.Root.gameObject.SetActive(true);
+            phase = Phase.Defeat;
+        }
+        else if (enemies.Count == 0)
+            phase = wave == FinalWave ? Phase.Victory : Phase.Upgrade;
+    }
+
+    private void UpdateViewport()
+    {
+        Rect safe = Screen.safeArea;
+        float scale = Mathf.Min(safe.width / Width, safe.height / Height);
+        viewport = new Rect(safe.center.x - Width * scale / 2,
+            Screen.height - safe.center.y - Height * scale / 2, Width * scale, Height * scale);
+    }
+
+    private void ReadPointer()
+    {
+        if (pointer == -2)
+        {
+            if (Input.GetMouseButton(0))
+                MovePointer(Input.mousePosition);
+            else
+                ReleasePointer();
+            return;
+        }
+
+        bool found = false;
+        for (int i = 0; i < Input.touchCount; i++)
+        {
+            Touch touch = Input.GetTouch(i);
+            if (pointer == -1 && touch.phase == TouchPhase.Began && BeginPointer(touch.position))
+                pointer = touch.fingerId;
+            if (touch.fingerId != pointer)
+                continue;
+
+            found = true;
+            if (touch.phase == TouchPhase.Ended || touch.phase == TouchPhase.Canceled)
+                ReleasePointer();
+            else
+                MovePointer(touch.position);
+            break;
+        }
+
+        if (pointer >= 0 && !found)
+            ReleasePointer();
+        if (pointer == -1 && Input.touchCount == 0 && Input.GetMouseButtonDown(0) &&
+            BeginPointer(Input.mousePosition))
+            pointer = -2;
+    }
+
+    private Vector2 ToArena(Vector2 screen) =>
+        (new Vector2(screen.x, Screen.height - screen.y) - viewport.position) / (viewport.width / Width);
+
+    private bool BeginPointer(Vector2 screen)
+    {
+        origin = ToArena(screen);
+        return new Rect(0, Field.yMin, Width, Height - Field.yMin).Contains(origin);
+    }
+
+    private void MovePointer(Vector2 screen)
+    {
+        Vector2 delta = ToArena(screen) - origin;
+        aim = delta.sqrMagnitude < 36 ? Vector2.zero : Vector2.ClampMagnitude(delta / 42, 1);
+    }
+
+    private void ReleasePointer()
+    {
+        pointer = -1;
+        aim = Vector2.zero;
+    }
+
+    private void UpdateEnemy(Enemy enemy, float dt)
+    {
+        Vector2 offset = player - enemy.Position;
+        float distance = offset.magnitude;
+        bool ranged = enemy.Kind == EnemyKind.Caster || enemy.Kind == EnemyKind.Warden;
+        float pace = enemy.Kind == EnemyKind.Runner ? 118 : 58;
+        float radius = Radius(enemy);
+        bool moving = !ranged || distance > 132;
+        if (moving)
+            enemy.Position = ClampToField(enemy.Position + offset.normalized * pace * dt, radius);
+
+        if (distance < radius + 10)
+            HurtPlayer();
+        enemy.Cooldown -= dt;
+        enemy.Recoil = Mathf.Max(0, enemy.Recoil - dt * 6);
+        enemy.Model.Place(WorldPosition(enemy.Position), Direction(offset), moving, enemy.Recoil, dt);
+        if (!ranged || enemy.Cooldown > 0 || distance > 225)
+            return;
+
+        Vector2 direction = offset.normalized;
+        enemy.Recoil = 1;
+        Fire(enemy.Position, direction, 151, true);
+        if (enemy.Kind == EnemyKind.Warden)
+        {
+            Fire(enemy.Position, Quaternion.Euler(0, 0, 22) * direction, 151, true);
+            Fire(enemy.Position, Quaternion.Euler(0, 0, -22) * direction, 151, true);
+        }
+        enemy.Cooldown = enemy.Kind == EnemyKind.Warden ? 0.95f : 1.65f;
+    }
+
+    private static float Radius(Enemy enemy) => enemy.Kind == EnemyKind.Warden ? 20 : 10;
+
+    private static Vector2 ClampToField(Vector2 position, float margin) => new Vector2(
+        Mathf.Clamp(position.x, Field.xMin + margin, Field.xMax - margin),
+        Mathf.Clamp(position.y, Field.yMin + margin, Field.yMax - margin));
+
+    private void Fire(Vector2 position, Vector2 direction, float speed, bool hostile)
+    {
+        Transform model = world.CreateShot(hostile ? Ember : Mint, hostile);
+        model.position = ShotPosition(position, hostile);
+        if (direction.sqrMagnitude > 0.001f)
+            model.rotation = Quaternion.LookRotation(Direction(direction));
+        shots.Add(new Shot { Position = position, Velocity = direction.normalized * speed, Hostile = hostile, Model = model });
+    }
+
+    private static Vector3 ShotPosition(Vector2 position, bool hostile) =>
+        WorldPosition(position) + Vector3.up * (hostile ? 0.33f : 0.49f);
+
+    private void HurtPlayer()
+    {
+        if (protection > 0 || health <= 0)
+            return;
+        health--;
+        protection = 0.8f;
+    }
+
+    private void UpdateShots(float dt)
+    {
+        for (int i = shots.Count - 1; i >= 0; i--)
+        {
+            Shot shot = shots[i];
+            Vector2 previous = shot.Position;
+            shot.Position += shot.Velocity * dt;
+            shot.Model.position = ShotPosition(shot.Position, shot.Hostile);
+            bool hit = false;
+            if (shot.Hostile)
+            {
+                hit = Intersects(previous, shot.Position, player, 12);
+                if (hit)
+                    HurtPlayer();
+            }
+            else
+            {
+                for (int j = enemies.Count - 1; j >= 0; j--)
+                {
+                    Enemy enemy = enemies[j];
+                    if (!Intersects(previous, shot.Position, enemy.Position, Radius(enemy) + 3))
+                        continue;
+                    enemy.Health -= damage;
+                    if (enemy.Health <= 0)
+                    {
+                        Destroy(enemy.Model.Root.gameObject);
+                        enemies.RemoveAt(j);
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+
+            if (hit || !Field.Contains(shot.Position))
+            {
+                Destroy(shot.Model.gameObject);
+                shots.RemoveAt(i);
+            }
+        }
+    }
+
+    private static bool Intersects(Vector2 start, Vector2 end, Vector2 center, float radius)
+    {
+        Vector2 line = end - start;
+        float along = line.sqrMagnitude > 0
+            ? Mathf.Clamp01(Vector2.Dot(center - start, line) / line.sqrMagnitude)
+            : 0;
+        return (start + line * along - center).sqrMagnitude <= radius * radius;
+    }
+
+    private void OnGUI()
+    {
+        UpdateViewport();
+        if (viewport.width <= 0)
+            return;
+        if (title == null)
+        {
+            title = new GUIStyle(GUI.skin.label) { fontSize = 26, fontStyle = FontStyle.Bold };
+            normal = new GUIStyle(GUI.skin.label) { fontSize = 15, wordWrap = true };
+            small = new GUIStyle(GUI.skin.label) { fontSize = 12 };
+        }
+
+        Box(new Rect(0, 0, viewport.xMin, Screen.height), Ink);
+        Box(new Rect(viewport.xMax, 0, Screen.width - viewport.xMax, Screen.height), Ink);
+        Box(new Rect(viewport.xMin, 0, viewport.width, viewport.yMin), Ink);
+        Box(new Rect(viewport.xMin, viewport.yMax, viewport.width, Screen.height - viewport.yMax), Ink);
+        Matrix4x4 original = GUI.matrix;
+        float scale = viewport.width / Width;
+        GUI.matrix = Matrix4x4.TRS(viewport.position, Quaternion.identity, new Vector3(scale, scale, 1));
+        DrawArena();
+        if (phase != Phase.Fighting)
+            DrawOverlay();
+        GUI.matrix = original;
+    }
+
+    private void DrawArena()
+    {
+        GUI.Label(new Rect(16, 15, 320, 38), "EMBER ARENA", title);
+        GUI.Label(new Rect(16, 60, 180, 24), $"Волна {wave} из {FinalWave}", normal);
+        for (int i = 0; i < 6; i++)
+            Box(new Rect(218 + 21 * i, 66, 16, 8), i < health ? Mint : new Color32(46, 61, 75, 255));
+
+        foreach (Enemy enemy in enemies)
+        {
+            Vector3 head = world.Project(WorldPosition(enemy.Position) + Vector3.up *
+                (enemy.Kind == EnemyKind.Warden ? 1.95f : 1.06f));
+            Vector2 point = ToArena(head);
+            float width = enemy.Kind == EnemyKind.Warden ? 48 : 23;
+            Box(new Rect(point.x - width / 2, point.y, width, 4), Ink);
+            Box(new Rect(point.x - width / 2, point.y, width * enemy.Health / enemy.MaxHealth, 4), Ember);
+        }
+
+        if (pointer != -1 && phase == Phase.Fighting)
+        {
+            Circle(origin, 31, new Color(0.7f, 0.9f, 1f, 0.13f));
+            Circle(origin + aim * 25, 10, new Color(0.7f, 0.9f, 1f, 0.6f));
+        }
+
+        GUI.Label(new Rect(16, 566, 328, 23), "Двигайся пальцем, остановись для выстрела", small);
+        GUI.Label(new Rect(16, 591, 328, 23), "На компьютере подойдут мышь, WASD и стрелки", small);
+    }
+
+    private void DrawOverlay()
+    {
+        Box(new Rect(28, 194, 304, 255), new Color32(32, 47, 64, 255));
+        if (phase == Phase.Upgrade)
+        {
+            GUI.Label(new Rect(47, 211, 266, 42), "Улучшение", title);
+            if (GUI.Button(new Rect(47, 264, 266, 43), "+1 к урону"))
+            {
+                damage++;
+                NextWave();
+            }
+            else if (GUI.Button(new Rect(47, 320, 266, 43), "Атака на 25% чаще"))
+            {
+                attackInterval /= 1.25f;
+                NextWave();
+            }
+            else if (GUI.Button(new Rect(47, 376, 266, 43), health < 6 ? "+2 здоровья" : "+20% к движению"))
+            {
+                if (health < 6)
+                    health = Mathf.Min(6, health + 2);
+                else
+                    speed *= 1.2f;
+                NextWave();
+            }
+            return;
+        }
+
+        string heading = phase == Phase.Ready ? "Первая искра" :
+            phase == Phase.Victory ? "Арена пройдена" : "Забег окончен";
+        string description = phase == Phase.Ready
+            ? "Переживи четыре волны и победи Стража. Герой стреляет, когда стоит на месте."
+            : $"Волна {wave} из {FinalWave}. Можно сразу начать новый забег.";
+        GUI.Label(new Rect(47, 222, 266, 42), heading, title);
+        GUI.Label(new Rect(47, 275, 266, 76), description, normal);
+        if (GUI.Button(new Rect(47, 370, 266, 48), phase == Phase.Ready ? "Начать забег" : "Играть снова"))
+        {
+            ResetRun();
+        }
+    }
+
+    private void Circle(Vector2 center, float radius, Color color)
+    {
+        Color previous = GUI.color;
+        GUI.color = color;
+        GUI.DrawTexture(new Rect(center.x - radius, center.y - radius, 2 * radius, 2 * radius), disc);
+        GUI.color = previous;
+    }
+
+    private static void Box(Rect rect, Color color)
+    {
+        Color previous = GUI.color;
+        GUI.color = color;
+        GUI.DrawTexture(rect, Texture2D.whiteTexture);
+        GUI.color = previous;
+    }
+}
