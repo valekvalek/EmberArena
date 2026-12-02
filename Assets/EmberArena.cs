@@ -954,15 +954,6 @@ public sealed class EmberArena : MonoBehaviour
     private void PrepareOffers()
     {
         offers.Clear();
-        if (wave == 1)
-        {
-            offers.Add(Random.Range(0, 2) == 0 ? Upgrade.Pierce : Upgrade.DoubleShot);
-            offers.Add(Random.Range(0, 2) == 0 ? Upgrade.Shield : Upgrade.Recovery);
-            Upgrade[] featured = { Upgrade.Ricochet, Upgrade.Frostbolt, Upgrade.HeavyBolt };
-            offers.Add(featured[Random.Range(0, featured.Length)]);
-            return;
-        }
-
         var available = new List<Upgrade>();
         foreach (Upgrade upgrade in UpgradePool)
             if (!upgrades.Contains(upgrade))
